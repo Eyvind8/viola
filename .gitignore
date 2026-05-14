@@ -1,0 +1,51 @@
+# =====================================================
+# violity — корневой .gitignore
+# =====================================================
+# Файлы с секретами и личными данными — никогда не пушим.
+
+# --- секреты ---
+.env
+.env.*
+*.env
+cookies.txt
+*.cookies
+env-template.txt           # содержит ссылки на сервисы — не критично, но проще исключить
+
+# --- IDE / OS ---
+.idea/
+.vscode/
+.fleet/
+.zed/
+.nova/
+.DS_Store
+Thumbs.db
+
+# --- разведочные артефакты в корне (большие HTML с сайта) ---
+/sample-*.html
+
+# --- Python venv (для разведочных скриптов) ---
+/.venv/
+__pycache__/
+*.pyc
+
+# --- внутри violity-parser/ дополнительные исключения ---
+violity-parser/.env
+violity-parser/.env.*
+violity-parser/vendor/
+violity-parser/node_modules/
+violity-parser/public/build/
+violity-parser/public/hot/
+violity-parser/public/storage/
+violity-parser/storage/*.key
+violity-parser/storage/logs/*.log
+violity-parser/storage/framework/cache/data/*
+violity-parser/storage/framework/sessions/*
+violity-parser/storage/framework/views/*
+violity-parser/bootstrap/cache/*.php
+violity-parser/.phpunit.result.cache
+violity-parser/.phpactor.json
+
+# --- мусор ---
+*.log
+*.tmp
+*.bak

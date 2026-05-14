@@ -1,0 +1,60 @@
+# =====================================================
+# violity-parser .env template
+# Скопируй в .env (не коммитить) и заполни секреты
+# Команда: cp env-template.txt .env  &&  edit .env
+# =====================================================
+
+APP_NAME="Violity Parser"
+APP_ENV=local
+APP_KEY=
+APP_DEBUG=true
+APP_URL=http://localhost
+APP_TIMEZONE=Europe/Kyiv
+APP_LOCALE=uk
+
+# --- БД (как в docker-compose.yml) ---
+DB_CONNECTION=mysql
+DB_HOST=mysql
+DB_PORT=3306
+DB_DATABASE=violity_parser
+DB_USERNAME=violity
+DB_PASSWORD=secret
+
+# --- Redis ---
+REDIS_HOST=redis
+REDIS_PORT=6379
+REDIS_PASSWORD=null
+
+# --- Очереди ---
+QUEUE_CONNECTION=database
+CACHE_STORE=redis
+
+# --- FlareSolverr (запущен на хосте, контейнер violity-fetcher) ---
+FLARESOLVERR_URL=http://host.docker.internal:8191/v1
+FLARESOLVERR_TIMEOUT=60000
+
+# --- Внешние сервисы ---
+
+# Numista (бесплатный API: https://api.numista.com)
+NUMISTA_API_KEY=
+
+# Telegram Bot (от @BotFather)
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+
+# AI отключён в MVP — оставляем пустым
+AI_PROVIDER=null
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-1.5-flash
+ANTHROPIC_API_KEY=
+ANTHROPIC_MODEL=claude-sonnet-4-6
+
+# --- Логирование ---
+LOG_CHANNEL=stack
+LOG_LEVEL=info
+
+# --- Violity-специфика ---
+VIOLITY_LISTING_URL=https://violity.com/ua/auction/174-numizmatika
+VIOLITY_FILTER=2
+VIOLITY_SORT=51
+VIOLITY_PAGES_TO_PARSE=10

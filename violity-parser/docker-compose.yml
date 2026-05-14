@@ -1,0 +1,111 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: violity-app
+    restart: unless-stopped
+    volumes:
+      - .:/var/www/html
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - violity-net
+
+  queue:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: violity-queue
+    restart: unless-stopped
+    command: php artisan queue:work database --tries=2 --backoff=60,300
+    volumes:
+      - .:/var/www/html
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - app
+    networks:
+      - violity-net
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: violity-scheduler
+    restart: unless-stopped
+    command: php artisan schedule:work
+    volumes:
+      - .:/var/www/html
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - app
+    networks:
+      - violity-net
+
+  mysql:
+    image: mysql:8.0
+    container_name: violity-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: violity_parser
+      MYSQL_USER: violity
+      MYSQL_PASSWORD: secret
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+    ports:
+      - "33062:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - violity-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: violity-redis
+    restart: unless-stopped
+    ports:
+      - "63792:6379"
+    networks:
+      - violity-net
+
+  phpmyadmin:
+    image: phpmyadmin:latest
+    container_name: violity-pma
+    restart: unless-stopped
+    environment:
+      PMA_HOST: mysql
+      PMA_PORT: 3306
+      PMA_USER: violity
+      PMA_PASSWORD: secret
+    ports:
+      - "38522:80"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - violity-net
+
+volumes:
+  mysql-data:
+
+networks:
+  violity-net:
+    driver: bridge
