@@ -1,6 +1,9 @@
 # Диаграмма pipeline: от парсера до Telegram
 
-Каждая секция — PNG (видно в любом markdown-вьювере) + опциональный раскрывающийся Mermaid-исходник для интерактивного просмотра на GitHub.
+Три формата для каждой диаграммы:
+1. **ASCII** — работает везде (терминал, raw text)
+2. **PNG** — рендер mermaid-cli, видно в любом markdown-вьювере
+3. **Mermaid** — интерактивный на GitHub (свернут под `<details>`)
 
 PNG генерируются из `.mmd` файлов в [`diagrams/`](diagrams/) через `mermaid-cli`:
 
@@ -16,6 +19,82 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd)/docs:/data" minlag/mermaid-cli
 ## 1. Архитектура — поток данных
 
 Компоненты и связи на уровне сервисов и контейнеров. Внешние сервисы справа (violity.com, Claude, Gemini, Numista, Telegram), Docker-стек по центру.
+
+### ASCII
+
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                          DOCKER STACK (на хосте)                              │
+│                                                                                │
+│  ┌────────────────────────────────────────────────────────────────────────┐  │
+│  │  violity-scheduler  (php artisan schedule:work, тикает каждую минуту)  │  │
+│  └──────────┬──────────────────┬──────────────────────┬───────────────────┘  │
+│             │ каждые 30 мин    │ каждые 5 мин         │ каждые 2 мин          │
+│             ▼                   ▼                      ▼                       │
+│  ┌─────────────────┐  ┌─────────────────┐   ┌──────────────────────┐         │
+│  │ violity:parse-  │  │ violity:refresh-│   │ violity:alert-window │         │
+│  │ listing         │  │ hot             │   │                      │         │
+│  └────────┬────────┘  └────────┬────────┘   └──────────┬───────────┘         │
+│           │                     │                       │                      │
+│           │ HTTP                │ HTTP                  │ SELECT GOOD/PLATINUM  │
+│           │                     │                       │                      │
+│           ▼                     ▼                       ▼                      │
+│  ┌──────────────────┐                            ┌──────────────────┐         │
+│  │  ViolityFetcher  │◄─────────────────┐         │ TelegramNotifier │         │
+│  └────────┬─────────┘                  │         └────────┬─────────┘         │
+│           │                            │                  │ HTTPS              │
+│           ▼ POST /v1                   │                  │                    │
+│  ┌─────────────────────────┐           │                  │                    │
+│  │  violity-fetcher :8191  │           │                  │                    │
+│  │  (FlareSolverr nodriver)│           │                  │                    │
+│  └────────┬────────────────┘           │                  │                    │
+│           │ headless Chromium          │                  │                    │
+│  ─ ─ ─ ─ ─│─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─│─ ─ ─ ─ ─ ─ ─ ─ ─│─ ─ ─ ─ ─ ─ ─ ─    │
+│           ▼                            │                  │                    │
+│       violity.com                      │                  │                    │
+│       (Cloudflare)                     │                  │                    │
+│  ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─│─ ─ ─ ─ ─ ─ ─ ─ ─│─ ─ ─ ─ ─ ─ ─ ─    │
+│                                        │                  │                    │
+│  ┌───────────────────┐                 │                  ▼                    │
+│  │ ViolityListing    │     ┌───────────┴──────────┐  Telegram Bot API          │
+│  │ Parser            │     │  AnalyzeAuctionJob   │  (api.telegram.org)        │
+│  └────────┬──────────┘     │  (queue worker)      │                            │
+│           │ LotPreviews    └──────┬────────┬──────┘                            │
+│           ▼                       │        │                                   │
+│  ┌──────────────────┐             │        │                                   │
+│  │ ViolityAuction   │◄────────────┘        │                                   │
+│  │ Saver            │  ViolityLotParser    │                                   │
+│  └────────┬─────────┘                      ▼                                   │
+│           │                       ┌────────────────────┐                       │
+│           │                       │ AuctionVerdict     │                       │
+│           │                       │ Engine             │                       │
+│           │                       └──┬───────┬──────┬──┘                       │
+│           │                          │       │      │                          │
+│           │             ┌────────────┘       │      └──────────┐               │
+│           │             ▼                    ▼                  ▼              │
+│           │   ┌──────────────────┐  ┌──────────────────┐ ┌────────────┐       │
+│           │   │ AuctionScorer    │  │ CoinAnalyzer     │ │ Numista    │       │
+│           │   │ (0-100 heuristic)│  │ (Claude/Gemini)  │ │ (sanity    │       │
+│           │   └──────────────────┘  └────────┬─────────┘ │ check)     │       │
+│           │                                  │ HTTPS     └─────┬──────┘       │
+│           │                                  ▼                 │              │
+│           │                       Anthropic / Google API        │              │
+│           │                                                     ▼              │
+│           ▼                                              violity-redis         │
+│  ┌─────────────────────────────────────────┐             :63792 (cache)       │
+│  │  violity-mysql :33062                    │                                  │
+│  │  - violity_auctions                      │                                  │
+│  │  - violity_sellers                       │                                  │
+│  │  - auction_analyses                      │                                  │
+│  │  - telegram_alerts                       │                                  │
+│  │  - jobs / failed_jobs                    │                                  │
+│  └─────────────────────────────────────────┘                                   │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+         📱 Пользователь  ◄──── Telegram уведомление (GOOD / PLATINUM)
+```
+
+### PNG
 
 ![Архитектура](images/pipeline-architecture.png)
 
@@ -120,6 +199,100 @@ flowchart TB
 
 Что происходит во времени с конкретным лотом от появления на violity до Telegram-алерта.
 
+### ASCII
+
+Колонки сверху вниз — таймлайн. Слева→направо — участники.
+
+```
+T+0  violity.com добавил лот "10 рублів 1904, золото"  ends_at = T+3h, bid = 50k UAH
+     ─────────────────────────────────────────────────────────────────────────────
+
+T+0  Scheduler  ──cron 30min──►  ParseViolityListingCommand
+                                          │
+                                          ├──► ViolityFetcher ─► FlareSolverr ─► violity.com (10 страниц)
+                                          │                                        │
+                                          │   ◄────────── HTML листинга ───────────┘
+                                          │
+                                          ├──► ViolityListingParser → 60 LotPreview
+                                          │
+                                          ├──► ViolityAuctionSaver
+                                          │           │
+                                          │           ▼
+                                          │      MySQL: INSERT violity_auctions, violity_sellers
+                                          │
+                                          ├──► SELECT active + ends_at<4h + no analysis
+                                          │
+                                          └──► dispatch AnalyzeAuctionJob → MySQL: jobs
+
+T+0  QueueWorker  ──dequeue──►  AnalyzeAuctionJob.handle()
+                                          │
+                                          ├──► ViolityFetcher.getLot(url) ─► FlareSolverr ─► violity.com
+                                          │                                                     │
+                                          │   ◄─────────── HTML страницы лота ──────────────────┘
+                                          │
+                                          ├──► ViolityLotParser → LotDetails (.e* поля, фото, цена, рейтинг)
+                                          │
+                                          ├──► ViolityAuctionSaver.saveDetails()
+                                          │           │
+                                          │           ▼
+                                          │      MySQL: UPDATE auction + Seller.rating
+                                          │
+                                          ├──► AuctionScorer.scoreDetailed() → base_score = 65
+                                          │     (≥ MIN_SCORE=40, идём дальше)
+                                          │
+                                          ├──► ClaudeAiAnalyzer.analyze()
+                                          │           │ HTTPS
+                                          │           ▼
+                                          │     api.anthropic.com
+                                          │           │
+                                          │   ◄───────┘ JSON {coin_type, rarity, market_uah:150000, ...}
+                                          │
+                                          ├──► AuctionVerdictEngine.evaluate()
+                                          │     margin = (150000-50000)/150000 × 100 = 66.7%
+                                          │     risk = base + AI authenticity_risk = 35
+                                          │     verdict thresholds → GOOD (margin ≥ 200% AND risk ≤ 60)
+                                          │
+                                          └──► MySQL: UPDATE auction_analyses
+                                                       verdict=GOOD, margin=66.7,
+                                                       market_price_uah=150000,
+                                                       ai_analysis = {...JSON...}
+
+         ━━━━━━━━━━━━━━━━━━━━━━━━━━ ... время идёт ... ━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+T+2h Scheduler  ──cron 2min──►  AlertWindowCommand
+                                          │
+                                          ├──► MySQL: SELECT WHERE
+                                          │            status=active
+                                          │            AND ends_at BETWEEN NOW AND NOW+60min
+                                          │            AND alert_sent=0
+                                          │            AND latestAnalysis.verdict IN (GOOD, PLATINUM)
+                                          │       → наш лот попадает
+                                          │
+                                          ├──► TelegramNotifier.notify(auction, analysis)
+                                          │           │ HTTPS
+                                          │           ▼
+                                          │     api.telegram.org/bot{token}/sendMessage
+                                          │           │
+                                          │   ◄───────┘ 200 OK
+                                          │
+                                          └──► MySQL: INSERT telegram_alerts
+                                                      UPDATE auction.alert_sent = 1
+
+T+2h ◄── 📱 Telegram пользователю:
+         "✅ GOOD: маржа +66.7%
+          Лот: 10 рублів 1904 року
+          Метал: Золото
+          Ставка: 50 000 грн (ставок: 0)
+          Продавець: Vikot (503.38)
+          Ринок: ~150 000 грн
+          Прибуток: 100 000 грн
+          Ризик: 35/100
+          До кінця: 60 хв (T+3h)
+          [Відкрити на Violity]"
+```
+
+### PNG
+
 ![Sequence diagram](images/pipeline-sequence.png)
 
 <details>
@@ -190,6 +363,68 @@ sequenceDiagram
 ## 3. Состояния verdict
 
 Все переходы между статусами analysis и условия алерта/переанализа.
+
+### ASCII
+
+```
+                          ┌──────────────────────┐
+                          │ dispatch Analyze     │
+                          │ AuctionJob           │
+                          └──────────┬───────────┘
+                                     │
+                                     ▼
+                          ╔══════════════════════╗
+                          ║      pending         ║
+                          ╚══════════┬═══════════╝
+                                     │ worker picks up
+                                     ▼
+                          ╔══════════════════════╗
+                          ║     analyzing        ║
+                          ╚══════╤════════╤══╤═══╝
+                                 │        │  │
+            exception / API err  │        │  │ scorer.early_exit
+                                 ▼        │  │ (fake/expert/catalog/no_photos)
+                          ╔════════════╗  │  ▼
+                          ║   failed   ║  │ ┌────────────┐
+                          ╚═════╤══════╝  │ │  skipped   │
+                                │         │ └────────────┘
+                       retry x2 │         │
+                                ▼         │ scorer + AI отработали
+                          ┌──────────┐    ▼
+                          │  failed_ │  ╔═══════════════╗
+                          │  jobs    │  ║   completed   ║
+                          └──────────┘  ╚═╤═════════════╝
+                                          │
+              ┌──────────┬───────────┬────┼────┬──────────┬───────────┐
+              │          │           │    │    │          │           │
+              ▼          ▼           ▼    │    ▼          ▼           ▼
+           ┌──────┐  ┌──────┐  ┌────────┐ │ ┌──────┐ ┌─────────┐ ┌────────┐
+           │ SKIP │  │ PASS │  │   OK   │ │ │ GOOD │ │PLATINUM │ │UNKNOWN │
+           └───┬──┘  └───┬──┘  └────┬───┘ │ └───┬──┘ └────┬────┘ └────┬───┘
+               │margin   │ margin   │margin    │margin    │margin    │AI не дал
+               │<50% или │ 50-100%  │100-200%  │200-400%  │≥400%     │цены
+               │risk>70  │          │risk≤80   │risk≤60   │risk≤40   │
+               │         │          │          │          │          │
+               │         │          │          │ ≤60 мин  │ ≤60 мин  │
+               │         │          │          │ до конца │ до конца │
+               │         │          │          ▼          ▼          │
+               │         │          │     ╔══════════════════╗       │
+               │         │          │     ║   alert sent     ║       │
+               │         │          │     ║  📱 Telegram     ║       │
+               │         │          │     ╚════════╤═════════╝       │
+               │         │          │              │                 │
+               │         │          │              ▼                 │
+               │         │          │            [END]               │
+               │         │          │                                │
+               │ bid     │ bid      │ bid                            │ bid
+               │ jump>10%│ jump>10% │ jump>10%                       │ jump>10%
+               └─────────┴──────────┴───────► re-dispatch ◄──────────┘
+                                                  │
+                                                  ▼
+                                       (обратно в pending)
+```
+
+### PNG
 
 ![Verdict states](images/pipeline-states.png)
 
