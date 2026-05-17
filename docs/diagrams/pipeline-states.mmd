@@ -1,0 +1,28 @@
+stateDiagram-v2
+    [*] --> Pending: dispatch AnalyzeAuctionJob
+
+    Pending --> Analyzing: job picked by worker
+    Analyzing --> Failed: exception / API error
+    Analyzing --> Skipped: early_exit<br/>fake/expert/catalog<br/>no_photos
+    Analyzing --> Completed: scorer + AI отработали
+
+    Failed --> Pending: retry (tries=2)
+    Failed --> [*]: failed_jobs
+
+    Completed --> SKIP: margin<50%<br/>OR risk>70<br/>OR score<40
+    Completed --> PASS: margin 50-100%
+    Completed --> OK: margin 100-200%<br/>risk ≤ 80
+    Completed --> GOOD: margin 200-400%<br/>risk ≤ 60
+    Completed --> PLATINUM: margin ≥ 400%<br/>risk ≤ 40
+    Completed --> UNKNOWN: AI не дал цены
+
+    GOOD --> AlertSent: ≤ 60 мин до конца
+    PLATINUM --> AlertSent: ≤ 60 мин до конца
+    AlertSent --> [*]: Telegram
+
+    SKIP --> ReAnalyzed: bid вырос >10%
+    PASS --> ReAnalyzed: bid вырос >10%
+    OK --> ReAnalyzed: bid вырос >10%
+    UNKNOWN --> ReAnalyzed: bid вырос >10%
+
+    ReAnalyzed --> Pending: re-dispatch

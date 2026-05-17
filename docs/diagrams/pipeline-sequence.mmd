@@ -1,0 +1,66 @@
+sequenceDiagram
+    autonumber
+    participant V as violity.com
+    participant FS as FlareSolverr
+    participant SC as Scheduler
+    participant PC as parse-listing
+    participant Q as Queue Worker
+    participant J as AnalyzeAuctionJob
+    participant AI as Claude API
+    participant DB as MySQL
+    participant AC as alert-window
+    participant TG as Telegram
+    actor U as Пользователь
+
+    Note over V: T+0: лот появился<br/>"10 рублів 1904, золото"<br/>ends_at = T+3h, bid = 50k UAH
+
+    SC->>PC: каждые 30 мин (cron)
+    PC->>FS: getListing(page 1..10)
+    FS->>V: headless Chromium<br/>обходит CF
+    V-->>FS: HTML листинга
+    FS-->>PC: clean HTML
+
+    PC->>PC: ViolityListingParser.parse()<br/>60 LotPreview из карточек
+    PC->>DB: saveListing() — INSERT auctions + sellers
+
+    PC->>DB: SELECT active + ends_at<4h + no analysis
+    PC->>Q: dispatch AnalyzeAuctionJob
+
+    Q->>J: handle()
+    J->>DB: SELECT auction
+
+    Note over J: первый анализ —<br/>нужен fetch страницы лота
+
+    J->>FS: getLot(url)
+    FS->>V: headless Chromium
+    V-->>FS: HTML лота
+    FS-->>J: clean HTML
+
+    J->>J: ViolityLotParser.parse()<br/>извлекает .e* поля,<br/>фото, current_bid, рейтинг
+    J->>DB: saveDetails() — UPDATE auction
+    J->>DB: INSERT auction_analyses<br/>status=analyzing
+
+    J->>J: AuctionScorer → 65
+
+    Note over J: score ≥ MIN_SCORE=40<br/>→ зовём AI
+
+    J->>AI: prompt со структурированными полями
+    AI-->>J: JSON с market_uah, rarity, risks
+
+    J->>J: AuctionVerdictEngine.evaluate()<br/>margin = (150k-50k)/150k = 66.7%<br/>verdict → GOOD
+
+    J->>DB: UPDATE analysis: verdict=GOOD,<br/>margin=66.7, market=150k
+
+    Note over V,DB: ... время идёт, лот к концу ...
+
+    Note over SC: T+2h — лот в окне 60 мин
+
+    SC->>AC: alert-window каждые 2 мин
+    AC->>DB: SELECT active + endingWithin(60)<br/>+ alert_sent=0 + verdict GOOD/PLATINUM
+    DB-->>AC: наш лот
+
+    AC->>TG: TelegramNotifier.notify()<br/>POST /sendMessage
+    TG-->>AC: 200 OK
+    AC->>DB: INSERT telegram_alerts<br/>UPDATE alert_sent=1
+
+    TG-->>U: notification<br/>GOOD: маржа +66.7%<br/>10 рублів 1904 року<br/>50 000 / ~150 000 UAH

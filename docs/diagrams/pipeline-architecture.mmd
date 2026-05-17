@@ -1,0 +1,93 @@
+flowchart TB
+    subgraph external[ВНЕШНИЕ СЕРВИСЫ]
+        VIOL[violity.com<br/>Cloudflare]
+        ANTHRO[Anthropic API<br/>Claude Haiku 4.5]
+        GEM[Google Gemini API<br/>flash-latest]
+        NUM[Numista API]
+        TG[Telegram Bot API]
+    end
+
+    subgraph docker[DOCKER STACK]
+        FETCH[violity-fetcher<br/>FlareSolverr :8191]
+        MYSQL[(violity-mysql<br/>:33062)]
+        REDIS[(violity-redis<br/>:63792)]
+
+        subgraph app[violity-app / queue / scheduler]
+            SCHED[Scheduler<br/>каждую минуту<br/>читает cron]
+            QUEUE[Queue Worker<br/>читает jobs из БД]
+
+            subgraph cmd[Console Commands]
+                PARSE[violity:parse-listing<br/>каждые 30 мин]
+                REFRESH[violity:refresh-hot<br/>каждые 5 мин]
+                ALERT[violity:alert-window<br/>каждые 2 мин]
+            end
+
+            subgraph svc[Services]
+                VF[ViolityFetcher]
+                VLP[ViolityListing<br/>Parser]
+                VLOP[ViolityLot<br/>Parser]
+                VAS[ViolityAuction<br/>Saver]
+                JOB[AnalyzeAuctionJob]
+                SCORER[AuctionScorer<br/>0-100 heuristic]
+                AI[CoinAnalyzer<br/>Claude / Gemini]
+                VENG[AuctionVerdict<br/>Engine]
+                TN[TelegramNotifier]
+            end
+        end
+    end
+
+    SCHED -.запускает.-> PARSE
+    SCHED -.запускает.-> REFRESH
+    SCHED -.запускает.-> ALERT
+
+    PARSE --> VF
+    REFRESH --> VF
+    JOB --> VF
+    VF -->|POST /v1<br/>request.get| FETCH
+    FETCH -->|headless<br/>Chromium| VIOL
+    VIOL -->|HTML| FETCH
+    FETCH -->|JSON solution| VF
+
+    PARSE --> VLP
+    VLP -->|LotPreviews| VAS
+    VAS -->|INSERT/UPDATE| MYSQL
+    PARSE -.dispatch.-> QUEUE
+    QUEUE -->|read| MYSQL
+    QUEUE -->|run| JOB
+
+    JOB --> VLOP
+    VLOP -->|LotDetails| VAS
+
+    JOB --> VENG
+    VENG --> SCORER
+    VENG --> AI
+    AI -->|claude| ANTHRO
+    AI -->|gemini| GEM
+    VENG -.sanity check.-> NUM
+    NUM -.cached 24h.-> REDIS
+
+    VENG -->|verdict + market_uah| JOB
+    JOB -->|UPDATE auction_analyses| MYSQL
+
+    REFRESH --> VLOP
+    REFRESH -.re-dispatch.-> QUEUE
+
+    ALERT -->|SELECT GOOD/PLATINUM| MYSQL
+    ALERT --> TN
+    TN -->|sendMessage| TG
+    TN -->|INSERT telegram_alerts| MYSQL
+    TG -.->|notification| USER([Пользователь])
+
+    style VIOL fill:#fcd34d,color:#000
+    style ANTHRO fill:#a78bfa,color:#fff
+    style GEM fill:#60a5fa,color:#fff
+    style TG fill:#34d399,color:#fff
+    style NUM fill:#f87171,color:#fff
+    style FETCH fill:#fb923c,color:#fff
+    style MYSQL fill:#94a3b8,color:#fff
+    style REDIS fill:#dc2626,color:#fff
+    style JOB fill:#fbbf24,color:#000
+    style VENG fill:#10b981,color:#fff
+    style AI fill:#a78bfa,color:#fff
+    style TN fill:#34d399,color:#fff
+    style USER fill:#06b6d4,color:#fff

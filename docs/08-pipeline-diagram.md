@@ -1,12 +1,34 @@
 # Диаграмма pipeline: от парсера до Telegram
 
-Все диаграммы — Mermaid. GitHub рендерит их автоматически. Локально — открыть в IDE с Mermaid-плагином (PhpStorm/VSCode) или на https://mermaid.live.
+Каждая секция — PNG (видно в любом markdown-вьювере) + опциональный раскрывающийся Mermaid-исходник для интерактивного просмотра на GitHub.
+
+PNG генерируются из `.mmd` файлов в [`diagrams/`](diagrams/) через `mermaid-cli`:
+
+```bash
+docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd)/docs:/data" minlag/mermaid-cli \
+  -i /data/diagrams/pipeline-architecture.mmd \
+  -o /data/images/pipeline-architecture.png \
+  -b transparent -s 2
+```
 
 ---
 
 ## 1. Архитектура — поток данных
 
-Компоненты и связи на уровне сервисов и контейнеров.
+Компоненты и связи на уровне сервисов и контейнеров. Внешние сервисы справа (violity.com, Claude, Gemini, Numista, Telegram), Docker-стек по центру.
+
+![Архитектура](images/pipeline-architecture.png)
+
+**Цветовая легенда:**
+- 🟡 violity.com — целевой сайт (Cloudflare)
+- 🟠 FlareSolverr — обход CF
+- 🟣 AI-сервисы (Claude / Gemini)
+- 🟢 Telegram, VerdictEngine, Notifier — выходные узлы
+- 🔴 Numista (опциональный sanity check), Redis
+- ⚪ MySQL — состояние
+
+<details>
+<summary>Mermaid-исходник (интерактивный на GitHub)</summary>
 
 ```mermaid
 flowchart TB
@@ -60,7 +82,7 @@ flowchart TB
     FETCH -->|JSON solution| VF
 
     PARSE --> VLP
-    VLP -->|LotPreview[]| VAS
+    VLP -->|LotPreviews| VAS
     VAS -->|INSERT/UPDATE| MYSQL
     PARSE -.dispatch.-> QUEUE
     QUEUE -->|read| MYSQL
@@ -74,43 +96,23 @@ flowchart TB
     VENG --> AI
     AI -->|claude| ANTHRO
     AI -->|gemini| GEM
-    VENG -.sanity check<br/>для драг металлов.-> NUM
+    VENG -.sanity check.-> NUM
     NUM -.cached 24h.-> REDIS
 
-    VENG -->|verdict + market_uah + margin| JOB
+    VENG -->|verdict + market_uah| JOB
     JOB -->|UPDATE auction_analyses| MYSQL
 
     REFRESH --> VLOP
-    REFRESH -.re-dispatch при bid jump.-> QUEUE
+    REFRESH -.re-dispatch.-> QUEUE
 
-    ALERT -->|SELECT GOOD/PLATINUM<br/>WHERE ends_at < 60min<br/>AND alert_sent=0| MYSQL
+    ALERT -->|SELECT GOOD/PLATINUM| MYSQL
     ALERT --> TN
     TN -->|sendMessage| TG
-    TN -->|INSERT telegram_alerts<br/>UPDATE alert_sent=1| MYSQL
-    TG -.->|📱 уведомление| USER([Пользователь])
-
-    style VIOL fill:#fcd34d,color:#000
-    style ANTHRO fill:#a78bfa,color:#fff
-    style GEM fill:#60a5fa,color:#fff
-    style TG fill:#34d399,color:#fff
-    style NUM fill:#f87171,color:#fff
-    style FETCH fill:#fb923c,color:#fff
-    style MYSQL fill:#94a3b8,color:#fff
-    style REDIS fill:#dc2626,color:#fff
-    style JOB fill:#fbbf24,color:#000
-    style VENG fill:#10b981,color:#fff
-    style AI fill:#a78bfa,color:#fff
-    style TN fill:#34d399,color:#fff
-    style USER fill:#06b6d4,color:#fff
+    TN -->|INSERT telegram_alerts| MYSQL
+    TG -.->|notification| USER([Пользователь])
 ```
 
-**Цветовая легенда:**
-- 🟡 violity.com — целевой сайт
-- 🟠 FlareSolverr — обход CF
-- 🟣 AI-сервисы (Claude / Gemini)
-- 🟢 Telegram, VerdictEngine, Notifier — выходные узлы
-- 🔴 Numista (опционально), Redis cache
-- ⚪ MySQL — состояние
+</details>
 
 ---
 
@@ -118,81 +120,81 @@ flowchart TB
 
 Что происходит во времени с конкретным лотом от появления на violity до Telegram-алерта.
 
+![Sequence diagram](images/pipeline-sequence.png)
+
+<details>
+<summary>Mermaid-исходник</summary>
+
 ```mermaid
 sequenceDiagram
     autonumber
     participant V as violity.com
     participant FS as FlareSolverr
     participant SC as Scheduler
-    participant PC as parse-listing<br/>Command
+    participant PC as parse-listing
     participant Q as Queue Worker
     participant J as AnalyzeAuctionJob
     participant AI as Claude API
     participant DB as MySQL
-    participant AC as alert-window<br/>Command
+    participant AC as alert-window
     participant TG as Telegram
+    actor U as Пользователь
 
-    Note over V: T+0: появился лот<br/>"10 рублів 1904, золото"<br/>ends_at = T+3h, bid = 50k UAH
+    Note over V: T+0: лот появился<br/>"10 рублів 1904, золото"<br/>ends_at = T+3h, bid = 50k UAH
 
-    SC->>PC: каждые 30 мин<br/>тикает по cron
-    PC->>FS: getListing(page1..10)
-    FS->>V: headless Chromium<br/>обходит CF challenge
+    SC->>PC: каждые 30 мин (cron)
+    PC->>FS: getListing(page 1..10)
+    FS->>V: headless Chromium<br/>обходит CF
     V-->>FS: HTML листинга
     FS-->>PC: clean HTML
 
     PC->>PC: ViolityListingParser.parse()<br/>60 LotPreview из карточек
-    PC->>DB: ViolityAuctionSaver.saveListing()<br/>INSERT violity_auctions<br/>INSERT violity_sellers
+    PC->>DB: saveListing() — INSERT auctions + sellers
 
-    PC->>DB: SELECT active + ends_at<4h<br/>+ нет analysis
-    Note over PC,DB: лот попадает в выборку
-    PC->>Q: AnalyzeAuctionJob::dispatch(id)<br/>INSERT jobs
+    PC->>DB: SELECT active + ends_at<4h + no analysis
+    PC->>Q: dispatch AnalyzeAuctionJob
 
-    Q->>J: dequeue, handle()
-    J->>DB: SELECT auction WHERE id=X
-
-    Note over J: первый анализ —<br/>last_lot_fetch_at = NULL<br/>→ нужен fetch страницы лота
-
-    J->>FS: getLot(auction.url)
+    Q->>J: handle()
+    J->>DB: SELECT auction
+    J->>FS: getLot(url)
     FS->>V: headless Chromium
-    V-->>FS: HTML страницы лота
+    V-->>FS: HTML лота
     FS-->>J: clean HTML
 
-    J->>J: ViolityLotParser.parse()<br/>извлекает .e* поля,<br/>фото, current_bid, рейтинг
-    J->>DB: ViolityAuctionSaver.saveDetails()<br/>UPDATE auction<br/>UPDATE seller.rating
-    J->>DB: INSERT auction_analyses<br/>status=analyzing<br/>analyzed_at_bid=50000
+    J->>J: ViolityLotParser.parse()
+    J->>DB: saveDetails() + INSERT analysis<br/>status=analyzing
 
-    J->>J: AuctionScorer.scoreDetailed()<br/>keywords + металл + ставки → 65
+    J->>J: AuctionScorer → 65
+    J->>AI: prompt со структурированными полями
+    AI-->>J: JSON с market_uah, rarity, risks
 
-    Note over J: score ≥ MIN_SCORE=40<br/>→ зовём AI
+    J->>J: AuctionVerdictEngine.evaluate()<br/>margin = 66.7%<br/>verdict → GOOD
 
-    J->>AI: POST /v1/messages<br/>с prompt по структурированным полям
-    AI-->>J: JSON {coin_type, rarity,<br/>authenticity_risk,<br/>estimated_market_price_uah: 150000,<br/>warnings: [...]}
+    J->>DB: UPDATE analysis: verdict=GOOD,<br/>margin=66.7, market=150k
 
-    J->>J: AuctionVerdictEngine.evaluate()<br/>margin = (150k-50k)/150k × 100 = 66.7%<br/>risk = base + auth_risk + ...<br/>verdict thresholds → GOOD
-
-    J->>DB: UPDATE auction_analyses<br/>verdict=GOOD, margin=66.7,<br/>market_price_uah=150000,<br/>status=completed,<br/>ai_analysis = {...}
-    J->>DB: UPDATE seller<br/>analyzed_count++,<br/>good_count++
-
-    Note over V,DB: ... время идёт, лот к концу ...
-
-    Note over SC: T+2h —<br/>лот в окне 60 мин
+    Note over V,DB: ... время идёт ...
 
     SC->>AC: alert-window каждые 2 мин
-    AC->>DB: SELECT WHERE active<br/>AND endingWithin(60)<br/>AND alert_sent=0<br/>AND latestAnalysis.verdict<br/>IN (GOOD, PLATINUM)
-    DB-->>AC: наш лот
-
-    AC->>TG: TelegramNotifier.notify()<br/>POST /sendMessage<br/>HTML с deal-details
+    AC->>DB: SELECT GOOD/PLATINUM + ≤60min<br/>+ alert_sent=0
+    AC->>TG: TelegramNotifier.notify()
     TG-->>AC: 200 OK
-    AC->>DB: INSERT telegram_alerts<br/>UPDATE auction.alert_sent=1
+    AC->>DB: INSERT telegram_alerts<br/>UPDATE alert_sent=1
 
-    TG-->>USER: 📱 уведомление<br/>"GOOD: маржа +66.7%<br/>10 рублів 1904 року<br/>50 000 / ~150 000 UAH"
-
-    actor USER as Пользователь
+    TG-->>U: notification<br/>GOOD: маржа +66.7%
 ```
+
+</details>
 
 ---
 
 ## 3. Состояния verdict
+
+Все переходы между статусами analysis и условия алерта/переанализа.
+
+![Verdict states](images/pipeline-states.png)
+
+<details>
+<summary>Mermaid-исходник</summary>
 
 ```mermaid
 stateDiagram-v2
@@ -200,64 +202,32 @@ stateDiagram-v2
 
     Pending --> Analyzing: job picked by worker
     Analyzing --> Failed: exception / API error
-    Analyzing --> Skipped: early_exit<br/>(fake_word, expert_word,<br/>catalog_word, no_photos)
+    Analyzing --> Skipped: early_exit<br/>fake/expert/catalog<br/>no_photos
     Analyzing --> Completed: scorer + AI отработали
 
     Failed --> Pending: retry (tries=2)
     Failed --> [*]: failed_jobs
 
-    Completed --> SKIP: margin<50% OR risk>70<br/>OR base_score<40
+    Completed --> SKIP: margin<50%<br/>OR risk>70<br/>OR score<40
     Completed --> PASS: margin 50-100%
     Completed --> OK: margin 100-200%<br/>risk ≤ 80
     Completed --> GOOD: margin 200-400%<br/>risk ≤ 60
     Completed --> PLATINUM: margin ≥ 400%<br/>risk ≤ 40
-    Completed --> UNKNOWN: AI не дал цены<br/>(market_price=0)
+    Completed --> UNKNOWN: AI не дал цены
 
-    GOOD --> AlertSent: alert-window<br/>через ≤ 60 мин до конца
-    PLATINUM --> AlertSent: alert-window<br/>через ≤ 60 мин до конца
-    AlertSent --> [*]: 📱 Telegram
+    GOOD --> AlertSent: ≤ 60 мин до конца
+    PLATINUM --> AlertSent: ≤ 60 мин до конца
+    AlertSent --> [*]: Telegram
 
-    SKIP --> ReAnalyzed: refresh-hot:<br/>bid вырос >10%<br/>от analyzed_at_bid
-    PASS --> ReAnalyzed: то же
-    OK --> ReAnalyzed: то же
-    UNKNOWN --> ReAnalyzed: то же
+    SKIP --> ReAnalyzed: bid вырос >10%
+    PASS --> ReAnalyzed: bid вырос >10%
+    OK --> ReAnalyzed: bid вырос >10%
+    UNKNOWN --> ReAnalyzed: bid вырос >10%
 
-    ReAnalyzed --> Pending: re-dispatch job
-
-    state SKIP <<choice>>
-    state PASS <<choice>>
-    state OK <<choice>>
-    state UNKNOWN <<choice>>
+    ReAnalyzed --> Pending: re-dispatch
 ```
 
----
-
-## 4. Расписание (cron-таблица)
-
-```mermaid
-gantt
-    title Scheduler — расписание команд (день)
-    dateFormat HH:mm
-    axisFormat %H:%M
-
-    section parse-listing
-    pages=10 --analyze (each 30 min)    :crit, 00:00, 30m
-    повтор                                       :30m
-    повтор                                       :30m
-    повтор                                       :30m
-    повтор                                       :30m
-
-    section refresh-hot
-    window=60 (each 5 min, lightweight) :active, 00:00, 5m
-    повтор × 11                                  :55m
-
-    section alert-window
-    window=60 (each 2 min)                       :00:00, 2m
-    повтор × 29                                  :58m
-
-    section daily cleanup
-    DELETE old auctions + failed_jobs   :milestone, 00:00, 0m
-```
+</details>
 
 ---
 
@@ -267,3 +237,16 @@ gantt
 - **Защита от двойного алерта**: `auction.alert_sent = 1` после успешной отправки + `notAlerted()` scope в `AlertWindowCommand`.
 - **Кэширование AI**: AI-ответ хранится в `auction_analyses.ai_analysis` JSON. Повторный вызов engine для того же лота **не** дёргает Claude — берёт из БД (если `last_lot_fetch_at` не старше 30 мин и `e_description` не пуст в Auction).
 - **Скип ради экономии токенов**: если `base_score < 40` или early_exit (fake/expert/catalog/no_photos) — AI **не вызывается**. Это режет ~70% бесполезных запросов.
+
+## Регенерация диаграмм
+
+При изменении `.mmd` файлов в [`diagrams/`](diagrams/):
+
+```bash
+cd docs
+for f in diagrams/*.mmd; do
+  out="images/$(basename ${f%.mmd}).png"
+  docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/data" minlag/mermaid-cli \
+    -i "/data/$f" -o "/data/$out" -b transparent -s 2
+done
+```
