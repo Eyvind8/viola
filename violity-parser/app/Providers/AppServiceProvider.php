@@ -3,10 +3,15 @@
 namespace App\Providers;
 
 use App\Contracts\AlertNotifierInterface;
+use App\Contracts\CoinAnalyzerInterface;
 use App\Contracts\ExchangeRateInterface;
+use App\Services\Analyzers\AiAnalyzerPromptBuilder;
+use App\Services\Analyzers\AuctionScorer;
+use App\Services\Analyzers\ClaudeAiAnalyzer;
+use App\Services\Analyzers\GeminiAiAnalyzer;
+use App\Services\Analyzers\NullCoinAnalyzer;
 use App\Services\Exchange\FixedExchangeRate;
 use App\Services\Notifications\TelegramNotifier;
-use App\Services\Analyzers\AuctionScorer;
 use App\Services\Parsers\ViolityFetcher;
 use App\Services\PriceComparison\AuctionVerdictEngine;
 use App\Services\PriceComparison\NumistaFetcher;
@@ -33,11 +38,27 @@ class AppServiceProvider extends ServiceProvider
         ));
 
         $this->app->singleton(AuctionScorer::class);
+        $this->app->singleton(AiAnalyzerPromptBuilder::class);
+
+        $this->app->bind(CoinAnalyzerInterface::class, fn ($app) => match (config('services.ai.provider')) {
+            'claude' => new ClaudeAiAnalyzer(
+                apiKey: config('services.anthropic.api_key') ?? '',
+                model: config('services.anthropic.model') ?? 'claude-haiku-4-5',
+                prompts: $app->make(AiAnalyzerPromptBuilder::class),
+            ),
+            'gemini' => new GeminiAiAnalyzer(
+                apiKey: config('services.gemini.api_key') ?? '',
+                model: config('services.gemini.model') ?? 'gemini-flash-latest',
+                prompts: $app->make(AiAnalyzerPromptBuilder::class),
+            ),
+            default => new NullCoinAnalyzer,
+        });
 
         $this->app->bind(AuctionVerdictEngine::class, fn ($app) => new AuctionVerdictEngine(
             scorer: $app->make(AuctionScorer::class),
+            ai: $app->make(CoinAnalyzerInterface::class),
             numista: $app->make(NumistaFetcher::class),
-            exchange: $app->make(\App\Contracts\ExchangeRateInterface::class),
+            exchange: $app->make(ExchangeRateInterface::class),
         ));
     }
 

@@ -93,6 +93,7 @@ class AnalyzeAuctionJob implements ShouldQueue
         $analysis->fill([
             'base_score' => $result['base_score'],
             'score_breakdown' => $result['score_breakdown'],
+            'ai_analysis' => $result['ai_analysis'] ?? null,
             'price_comparison' => $result['price_comparison'],
             'market_price_uah' => $result['market_price_uah'],
             'margin_percent' => $result['margin_percent'],

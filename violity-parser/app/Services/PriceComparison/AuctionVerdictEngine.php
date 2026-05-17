@@ -2,19 +2,21 @@
 
 namespace App\Services\PriceComparison;
 
+use App\Contracts\CoinAnalyzerInterface;
 use App\Contracts\ExchangeRateInterface;
 use App\Enums\Verdict;
 use App\Models\Auction;
 use App\Services\Analyzers\AuctionScorer;
-use Illuminate\Support\Facades\Log;
 
 /**
- * Принимает Auction (уже с детализацией со страницы лота), оценивает:
+ * Принимает Auction (с детализацией со страницы лота), оценивает:
  *   1. heuristic score через AuctionScorer
- *   2. рыночную цену через NumistaFetcher (melt × коллекторский множитель)
- *   3. margin от current_bid
- *   4. risk score (специфика аукциона)
- *   5. итоговый verdict
+ *   2. AI-аналитик (Claude/Gemini) → estimated_market_price_uah как primary
+ *   3. NumistaFetcher используется только как sanity-check для драгметаллов
+ *      (если AI цена сильно ниже melt value — подозрение, +risk)
+ *   4. margin от current_bid
+ *   5. risk score (специфика аукциона + AI authenticity_risk)
+ *   6. verdict по таблице
  */
 class AuctionVerdictEngine
 {
@@ -22,7 +24,6 @@ class AuctionVerdictEngine
      * Verdict пороги (margin% и max risk).
      */
     private const THRESHOLDS = [
-        // [verdict, min_margin, max_risk]
         [Verdict::Platinum, 400.0, 40],
         [Verdict::Good,     200.0, 60],
         [Verdict::Ok,       100.0, 80],
@@ -30,6 +31,7 @@ class AuctionVerdictEngine
 
     public function __construct(
         private readonly AuctionScorer $scorer,
+        private readonly CoinAnalyzerInterface $ai,
         private readonly NumistaFetcher $numista,
         private readonly ExchangeRateInterface $exchange,
     ) {}
@@ -39,6 +41,7 @@ class AuctionVerdictEngine
      *   verdict: Verdict,
      *   base_score: int,
      *   score_breakdown: array,
+     *   ai_analysis: ?array,
      *   market_price_uah: ?float,
      *   margin_percent: ?float,
      *   profit_uah: ?float,
@@ -51,12 +54,13 @@ class AuctionVerdictEngine
         $scoreBreakdown = $this->scorer->scoreDetailed($auction);
         $baseScore = $scoreBreakdown['total'];
 
-        // Early exit по скорингу — сразу SKIP
+        // Early exit по скорингу — сразу SKIP, AI не зовём (экономия токенов)
         if ($scoreBreakdown['early_exit'] !== null) {
             return $this->buildResult(
                 verdict: Verdict::Skip,
                 baseScore: $baseScore,
                 scoreBreakdown: $scoreBreakdown,
+                aiAnalysis: null,
                 marketPriceUah: null,
                 margin: null,
                 profit: null,
@@ -70,6 +74,7 @@ class AuctionVerdictEngine
                 verdict: Verdict::Skip,
                 baseScore: $baseScore,
                 scoreBreakdown: $scoreBreakdown,
+                aiAnalysis: null,
                 marketPriceUah: null,
                 margin: null,
                 profit: null,
@@ -78,46 +83,42 @@ class AuctionVerdictEngine
             );
         }
 
-        // Numista: пытаемся найти monetку
-        $query = $this->buildNumistaQuery($auction);
-        $prices = $this->numista->search($query);
+        // Главный источник — AI
+        $aiResult = $this->ai->analyze($auction);
+        $marketUah = (float) ($aiResult['estimated_market_price_uah'] ?? 0);
+        $currentBid = (int) $auction->current_bid;
 
-        if ($prices === []) {
+        if ($marketUah <= 0 || $currentBid === 0) {
             return $this->buildResult(
                 verdict: Verdict::Unknown,
                 baseScore: $baseScore,
                 scoreBreakdown: $scoreBreakdown,
+                aiAnalysis: $aiResult,
                 marketPriceUah: null,
                 margin: null,
                 profit: null,
-                risk: 50,
-                priceComparison: ['numista_query' => $query, 'matches' => []],
-            );
-        }
-
-        // Берём медианную из найденных (между min и max)
-        $usdPrices = array_column($prices, 'price_usd');
-        sort($usdPrices);
-        $median = $usdPrices[(int) floor(count($usdPrices) / 2)];
-        $marketUah = $this->exchange->convert($median, 'USD', 'UAH');
-
-        $currentBid = (int) $auction->current_bid;
-        if ($currentBid === 0) {
-            return $this->buildResult(
-                verdict: Verdict::Unknown,
-                baseScore: $baseScore,
-                scoreBreakdown: $scoreBreakdown,
-                marketPriceUah: $marketUah,
-                margin: null,
-                profit: null,
-                risk: 50,
-                priceComparison: ['numista_query' => $query, 'matches' => $prices, 'reason' => 'no_current_bid'],
+                risk: 60,
+                priceComparison: [
+                    'source' => 'ai',
+                    'reason' => $marketUah <= 0 ? 'ai_market_zero' : 'no_current_bid',
+                ],
             );
         }
 
         $margin = (($marketUah - $currentBid) / $marketUah) * 100.0;
         $profit = $marketUah - $currentBid;
-        $risk = $this->calcRiskScore($auction, $margin, $scoreBreakdown);
+
+        // Sanity check: для драгметаллов сравниваем AI-цену с melt value.
+        // Если AI цена < melt — это подозрительно (либо AI занизил, либо лот странный).
+        $sanityRiskBoost = 0;
+        $sanityInfo = null;
+        if ($this->isPreciousMetal($auction, $aiResult)) {
+            $sanityInfo = $this->meltSanityCheck($auction, $aiResult, $marketUah);
+            $sanityRiskBoost = $sanityInfo['risk_boost'] ?? 0;
+        }
+
+        $risk = $this->calcRiskScore($auction, $margin, $aiResult) + $sanityRiskBoost;
+        $risk = min(max($risk, 0), 100);
 
         $verdict = $this->determineVerdict($margin, $risk);
 
@@ -125,79 +126,72 @@ class AuctionVerdictEngine
             verdict: $verdict,
             baseScore: $baseScore,
             scoreBreakdown: $scoreBreakdown,
+            aiAnalysis: $aiResult,
             marketPriceUah: round($marketUah, 2),
             margin: round($margin, 2),
             profit: round($profit, 2),
             risk: $risk,
             priceComparison: [
-                'numista_query' => $query,
-                'matches' => $prices,
-                'median_usd' => $median,
-                'usd_uah_rate' => round($this->exchange->convert(1.0, 'USD', 'UAH'), 4),
+                'source' => 'ai',
+                'provider' => $aiResult['provider'] ?? 'unknown',
+                'ai_market_uah' => $marketUah,
+                'ai_western_usd' => $aiResult['estimated_western_price_usd'] ?? 0,
+                'sanity' => $sanityInfo,
             ],
         );
     }
 
-    /**
-     * Numista ищет по английскому → транслируем украинские/русские нумизматические термины.
-     */
-    private const QUERY_TRANSLATIONS = [
-        '/\bрубл[еяьії]+в?\b/iu' => 'ruble',
-        '/\bкопійк[аиу]?\b/iu' => 'kopek',
-        '/\bкопе[йє]к[аиу]?\b/iu' => 'kopek',
-        '/\bкарбован(ец|ця|ців|ці)?\b/iu' => 'karbovanets',
-        '/\bгривн[яіі]\b/iu' => 'hryvnia',
-        '/\bпен(с|сі)\b/iu' => 'pence',
-        '/\bдолар(а|ів)?\b/iu' => 'dollar',
-        '/\bцент(а|ів)?\b/iu' => 'cent',
-        '/\bталер\b/iu' => 'thaler',
-        '/\bРос(сія|ійська|сия|ійський)?\b/iu' => 'Russia',
-        '/\bСРСР|СССР\b/iu' => 'USSR',
-        '/\bУкраїн[аи]\b/iu' => 'Ukraine',
-        '/\bАнгл[іи][ияія]\b/iu' => 'England',
-        '/\bВеликобритан[іи][яії]\b/iu' => 'Britain',
-        '/\bкорол(ев|іви|еви)\b/iu' => 'queen',
-        '/\bроку?\b/iu' => '',
-        '/\bр\.\b/iu' => '',
-        '/\bг\.\b/iu' => '',
-    ];
-
-    private const METAL_TRANSLATIONS = [
-        'золото' => 'gold',
-        'срібло' => 'silver',
-        'серебро' => 'silver',
-        'мідь' => 'copper',
-        'медь' => 'copper',
-        'бронза' => 'bronze',
-        'платина' => 'platinum',
-        'нікель' => 'nickel',
-        'никель' => 'nickel',
-    ];
-
-    private function buildNumistaQuery(Auction $auction): string
+    private function isPreciousMetal(Auction $auction, array $aiResult): bool
     {
-        $title = preg_replace(
-            array_keys(self::QUERY_TRANSLATIONS),
-            array_values(self::QUERY_TRANSLATIONS),
-            (string) $auction->title,
+        $haystack = mb_strtolower(
+            ($auction->metal_caption ?? '') . ' '
+            . ($aiResult['material'] ?? '') . ' '
+            . ($aiResult['coin_type'] ?? ''),
         );
 
-        $parts = [$title];
-
-        if ($auction->metal_caption !== null) {
-            $metalLower = mb_strtolower($auction->metal_caption);
-            foreach (self::METAL_TRANSLATIONS as $ua => $en) {
-                if (str_contains($metalLower, $ua)) {
-                    $parts[] = $en;
-                    break;
-                }
-            }
-        }
-
-        return trim(preg_replace('/\s+/u', ' ', implode(' ', array_filter($parts))));
+        return str_contains($haystack, 'золото') || str_contains($haystack, 'gold')
+            || str_contains($haystack, 'срібло') || str_contains($haystack, 'серебро') || str_contains($haystack, 'silver')
+            || str_contains($haystack, 'платина') || str_contains($haystack, 'platinum');
     }
 
-    private function calcRiskScore(Auction $auction, float $margin, array $scoreBreakdown): int
+    /**
+     * Sanity check: вызываем Numista (если есть key), сравниваем melt с AI-ценой.
+     * Возвращает ['risk_boost' => int, 'note' => string, 'melt_uah' => ?float]
+     */
+    private function meltSanityCheck(Auction $auction, array $aiResult, float $aiMarketUah): array
+    {
+        $query = trim(
+            ($aiResult['search_query_ebay'] ?? '')
+            ?: ($auction->title . ' ' . ($auction->metal_caption ?? ''))
+        );
+
+        $prices = $this->numista->search($query);
+        if ($prices === []) {
+            return ['risk_boost' => 0, 'note' => 'no_numista_match', 'melt_uah' => null];
+        }
+
+        $usd = array_column($prices, 'price_usd');
+        sort($usd);
+        $median = (float) $usd[(int) floor(count($usd) / 2)];
+        $meltUah = $this->exchange->convert($median, 'USD', 'UAH');
+
+        // AI занизил цену драгметалла ниже его melt → подозрение
+        if ($aiMarketUah > 0 && $aiMarketUah < $meltUah * 0.7) {
+            return [
+                'risk_boost' => 25,
+                'note' => 'ai_below_melt',
+                'melt_uah' => round($meltUah, 2),
+            ];
+        }
+
+        return [
+            'risk_boost' => 0,
+            'note' => 'ok',
+            'melt_uah' => round($meltUah, 2),
+        ];
+    }
+
+    private function calcRiskScore(Auction $auction, float $margin, array $aiResult): int
     {
         $risk = 0;
 
@@ -208,24 +202,38 @@ class AuctionVerdictEngine
             $risk += 15;
         }
 
-        // Низкое качество описания
-        $descLen = mb_strlen($auction->e_description ?? '');
-        if ($descLen < 30) {
-            $risk += 20;
+        // AI authenticity_risk
+        $auth = strtoupper((string) ($aiResult['authenticity_risk'] ?? 'MEDIUM'));
+        $risk += match ($auth) {
+            'HIGH' => 35,
+            'MEDIUM' => 10,
+            'LOW' => 0,
+            default => 10,
+        };
+
+        // AI description_quality
+        $dq = strtoupper((string) ($aiResult['description_quality'] ?? 'MEDIUM'));
+        if ($dq === 'LOW') {
+            $risk += 10;
         }
 
-        // Мало фото — скрывают дефекты
+        // Низкое качество описания (длина)
+        $descLen = mb_strlen($auction->e_description ?? '');
+        if ($descLen < 30) {
+            $risk += 10;
+        }
+
+        // Мало фото
         if ($auction->photo_count < 3) {
-            $risk += 15;
+            $risk += 10;
         }
 
         // Продавец
-        $seller = $auction->seller;
-        $rating = $seller?->rating ?? 0;
+        $rating = $auction->seller?->rating ?? 0;
         if ($rating < 5 && $rating > 0) {
-            $risk += 20;
+            $risk += 15;
         } elseif ($rating === 0.0) {
-            $risk += 25;
+            $risk += 20;
         }
 
         // Подозрительно тихо: 0 ставок + watchers > 20 + час до конца
@@ -260,6 +268,7 @@ class AuctionVerdictEngine
         Verdict $verdict,
         int $baseScore,
         array $scoreBreakdown,
+        ?array $aiAnalysis,
         ?float $marketPriceUah,
         ?float $margin,
         ?float $profit,
@@ -270,6 +279,7 @@ class AuctionVerdictEngine
             'verdict' => $verdict,
             'base_score' => $baseScore,
             'score_breakdown' => $scoreBreakdown,
+            'ai_analysis' => $aiAnalysis,
             'market_price_uah' => $marketPriceUah,
             'margin_percent' => $margin,
             'profit_uah' => $profit,
